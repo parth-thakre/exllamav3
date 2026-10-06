@@ -12,8 +12,16 @@ from ..model.model_tp_alloc import TPAllocation
 from .multilinear import MultiLinear
 from ..util.backend import DECODE_MAX_BSZ
 from ..util.tensor import g_tensor_cache
+import os
 
 MAX_BSZN = DECODE_MAX_BSZ  # must match MAX_BSZN in exllamav3_ext/libtorch/mlp.h and block_sparse_mlp.py
+
+# Rows (bsz * q_len) the graphed GatedMLP path (BC_GatedMLP.run_bszN) takes; sizes its static scratch.
+# Must match MLP_MAX_ROWS in exllamav3_ext/libtorch/mlp.h. A batched speculative verify is
+# bsz x (draft + 1) rows (4 x 8 = 32); above the limit the eager path runs.
+# EXL3_BC_MLP_MAX_ROWS lowers the limit (8 is the previous behaviour)
+MLP_MAX_ROWS = 32
+_bc_mlp_max_rows = max(1, min(int(os.environ.get("EXL3_BC_MLP_MAX_ROWS", MLP_MAX_ROWS)), MLP_MAX_ROWS))
 
 
 def gated_act_slopes(activation_fn: str, g: torch.Tensor, u: torch.Tensor, act_limit: float, act_limit2: float = 0.0):
@@ -801,10 +809,10 @@ class GatedMLP(Module):
             if mgu is not None or can_separate:
                 out_f = mgu.out_features if mgu is not None else g0.out_features
                 self.bsz1_pa_args = [
-                    (device, (2, MAX_BSZN, self.hidden_size), self.interm_dtype, "gu"),
-                    (device, (2, MAX_BSZN, out_f), self.interm_dtype, "a1"),
-                    (device, (1, MAX_BSZN, out_f), torch.half, "a2"),
-                    (device, (1, MAX_BSZN, out_f), torch.half, "down_xh"),
+                    (device, (2, MLP_MAX_ROWS, self.hidden_size), self.interm_dtype, "gu"),
+                    (device, (2, MLP_MAX_ROWS, out_f), self.interm_dtype, "a1"),
+                    (device, (1, MLP_MAX_ROWS, out_f), torch.half, "a2"),
+                    (device, (1, MLP_MAX_ROWS, out_f), torch.half, "down_xh"),
                 ]
                 self.bc = ext.BC_GatedMLP(
                     *(g_tensor_cache.get(*arg) for arg in self.bsz1_pa_args),
@@ -875,7 +883,7 @@ class GatedMLP(Module):
 
             for s in r:
 
-                if self.bc is not None and bsz * q_len <= MAX_BSZN:
+                if self.bc is not None and bsz * q_len <= _bc_mlp_max_rows:
                     d = torch.empty_like(x, dtype = out_dtype or self.out_dtype)
                     xv = x.view(1, bsz * q_len, dim)     # local view: x itself feeds every slice
                     self.bc.run_bszN(xv, d.view(xv.shape))
